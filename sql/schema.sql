@@ -1,10 +1,4 @@
--- ============================================================
---  EcoGrid EMS — PostgreSQL Schema (for Supabase)
--- ============================================================
---  Run this ONCE in Supabase → SQL Editor → New Query → Run.
---  Supabase already gives you a database, so NO "CREATE DATABASE"
---  or "USE" commands are needed.
--- ============================================================
+
 
 -- TABLE 1: energy_sources
 -- Stores every registered solar panel / wind turbine.
@@ -12,10 +6,10 @@
 -- just like MySQL's AUTO_INCREMENT.
 CREATE TABLE IF NOT EXISTS energy_sources (
     id          SERIAL PRIMARY KEY,
-    type        VARCHAR(20)       NOT NULL,   -- 'Solar' or 'Wind'
-    name        VARCHAR(100)      NOT NULL,   -- e.g. 'Block A Rooftop Array'
-    location    VARCHAR(100)      NOT NULL,   -- e.g. 'Main Campus'
-    capacity_kw DOUBLE PRECISION  NOT NULL    -- max capacity in kilowatts
+    type        VARCHAR(20)       NOT NULL,   
+    name        VARCHAR(100)      NOT NULL,   
+    location    VARCHAR(100)      NOT NULL,   -- 
+    capacity_kw DOUBLE PRECISION  NOT NULL    
 );
 
 -- TABLE 2: generation_records
@@ -26,8 +20,8 @@ CREATE TABLE IF NOT EXISTS energy_sources (
 CREATE TABLE IF NOT EXISTS generation_records (
     id          SERIAL PRIMARY KEY,
     source_id   INT              NOT NULL,
-    raw_kwh     DOUBLE PRECISION NOT NULL,    -- raw meter reading
-    net_kwh     DOUBLE PRECISION NOT NULL,    -- after efficiency loss
+    raw_kwh     DOUBLE PRECISION NOT NULL,    
+    net_kwh     DOUBLE PRECISION NOT NULL,    
     record_date DATE             NOT NULL,
     FOREIGN KEY (source_id) REFERENCES energy_sources(id) ON DELETE CASCADE
 );
@@ -36,18 +30,12 @@ CREATE TABLE IF NOT EXISTS generation_records (
 -- Tracks how much electricity the campus/community consumed each day.
 CREATE TABLE IF NOT EXISTS consumption_records (
     id          SERIAL PRIMARY KEY,
-    kwh         DOUBLE PRECISION NOT NULL,    -- kWh consumed
+    kwh         DOUBLE PRECISION NOT NULL,    
     record_date DATE             NOT NULL
 );
 
 
--- ============================================================
---  SAMPLE / SEED DATA (run once to have test data in the app)
--- ============================================================
---  This matches the seed data from the original Java code.
---  CURRENT_DATE is a PostgreSQL function that returns today's date,
---  so the data is always relative to when you run this script.
--- ============================================================
+
 
 -- 3 energy sources: 2 Solar panels + 1 Wind turbine
 INSERT INTO energy_sources (type, name, location, capacity_kw) VALUES
@@ -56,16 +44,15 @@ INSERT INTO energy_sources (type, name, location, capacity_kw) VALUES
     ('Solar', 'Library Solar Canopy',   'Central Block',  35.0);
 
 -- 6 generation records over the last 5 days
--- net_kwh is calculated using efficiency factors:
---   Solar: raw × 0.92 (inverter efficiency)
---   Wind:  raw × 0.88 (turbine efficiency)
+
+
 INSERT INTO generation_records (source_id, raw_kwh, net_kwh, record_date) VALUES
-    (1, 210.0, 193.20, CURRENT_DATE - INTERVAL '4 days'),   -- Solar source 1
-    (2, 340.0, 299.20, CURRENT_DATE - INTERVAL '4 days'),   -- Wind  source 2
-    (1, 235.0, 216.20, CURRENT_DATE - INTERVAL '3 days'),   -- Solar source 1
-    (3, 150.0, 138.00, CURRENT_DATE - INTERVAL '2 days'),   -- Solar source 3
-    (2, 410.0, 360.80, CURRENT_DATE - INTERVAL '1 day'),    -- Wind  source 2
-    (1, 245.0, 225.40, CURRENT_DATE);                        -- Solar source 1
+    (1, 210.0, 193.20, CURRENT_DATE - INTERVAL '4 days'),   
+    (2, 340.0, 299.20, CURRENT_DATE - INTERVAL '4 days'),   
+    (1, 235.0, 216.20, CURRENT_DATE - INTERVAL '3 days'),   
+    (3, 150.0, 138.00, CURRENT_DATE - INTERVAL '2 days'),   
+    (2, 410.0, 360.80, CURRENT_DATE - INTERVAL '1 day'),    
+    (1, 245.0, 225.40, CURRENT_DATE);                        
 
 -- 5 consumption records over the last 5 days
 INSERT INTO consumption_records (kwh, record_date) VALUES
