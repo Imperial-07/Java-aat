@@ -22,16 +22,39 @@ class DashboardStats {
     }
 }
 
+class DashboardSnapshot {
+    public final List<EnergySource> sources;
+    public final List<GenerationRecord> generations;
+    public final List<ConsumptionRecord> consumptions;
+    public final DashboardStats stats;
+
+    public DashboardSnapshot(List<EnergySource> sources,
+                             List<GenerationRecord> generations,
+                             List<ConsumptionRecord> consumptions,
+                             DashboardStats stats) {
+        this.sources = sources;
+        this.generations = generations;
+        this.consumptions = consumptions;
+        this.stats = stats;
+    }
+}
+
 class EnergyRepository {
 
     private final ExecutorService executor =
             Executors.newFixedThreadPool(4);
 
     public EnergyRepository() {
-        try {
-            DatabaseConnection.getConnection();
-        } catch (SQLException e) {
-            System.err.println("Database connection warning: " + e.getMessage());
+        this(true);
+    }
+
+    public EnergyRepository(boolean connectOnInit) {
+        if (connectOnInit) {
+            try {
+                DatabaseConnection.getConnection();
+            } catch (SQLException e) {
+                System.err.println("Database connection warning: " + e.getMessage());
+            }
         }
     }
 
@@ -168,13 +191,21 @@ class EnergyRepository {
     }
 
     public List<EnergySource> getAllSources() {
+        try (Connection conn = DatabaseConnection.openNewConnection()) {
+            return getAllSources(conn);
+        } catch (SQLException e) {
+            System.err.println("Error fetching sources: " + e.getMessage());
+            return new ArrayList<>();
+        }
+    }
+
+    private List<EnergySource> getAllSources(Connection conn) throws SQLException {
         List<EnergySource> sources = new ArrayList<>();
 
         String sql = "SELECT id, source_type, source_name, "
                 + "location, capacity_kw FROM energy_sources ORDER BY id";
 
-        try (Connection conn = DatabaseConnection.openNewConnection();
-             PreparedStatement pstmt = conn.prepareStatement(sql);
+        try (PreparedStatement pstmt = conn.prepareStatement(sql);
              ResultSet rs = pstmt.executeQuery()) {
 
             while (rs.next()) {
@@ -186,9 +217,6 @@ class EnergyRepository {
                         rs.getDouble("capacity_kw")
                 ));
             }
-
-        } catch (SQLException e) {
-            System.err.println("Error fetching sources: " + e.getMessage());
         }
 
         return sources;
@@ -293,6 +321,15 @@ class EnergyRepository {
     }
 
     public List<GenerationRecord> getGenerationRecords() {
+        try (Connection conn = DatabaseConnection.openNewConnection()) {
+            return getGenerationRecords(conn);
+        } catch (SQLException e) {
+            System.err.println("Error fetching generation records: " + e.getMessage());
+            return new ArrayList<>();
+        }
+    }
+
+    private List<GenerationRecord> getGenerationRecords(Connection conn) throws SQLException {
         List<GenerationRecord> records = new ArrayList<>();
 
         String sql = "SELECT g.id, g.source_id, g.energy_kwh, "
@@ -302,8 +339,7 @@ class EnergyRepository {
                 + "JOIN energy_sources s ON g.source_id = s.id "
                 + "ORDER BY g.recorded_at DESC";
 
-        try (Connection conn = DatabaseConnection.openNewConnection();
-             PreparedStatement pstmt = conn.prepareStatement(sql);
+        try (PreparedStatement pstmt = conn.prepareStatement(sql);
              ResultSet rs = pstmt.executeQuery()) {
 
             while (rs.next()) {
@@ -322,9 +358,6 @@ class EnergyRepository {
                         toLocalDate(rs.getTimestamp("recorded_at"))
                 ));
             }
-
-        } catch (SQLException e) {
-            System.err.println("Error fetching generation records: " + e.getMessage());
         }
 
         return records;
@@ -396,13 +429,21 @@ class EnergyRepository {
     }
 
     public List<ConsumptionRecord> getConsumptionRecords() {
+        try (Connection conn = DatabaseConnection.openNewConnection()) {
+            return getConsumptionRecords(conn);
+        } catch (SQLException e) {
+            System.err.println("Error fetching consumption: " + e.getMessage());
+            return new ArrayList<>();
+        }
+    }
+
+    private List<ConsumptionRecord> getConsumptionRecords(Connection conn) throws SQLException {
         List<ConsumptionRecord> records = new ArrayList<>();
 
         String sql = "SELECT id, energy_kwh, recorded_at "
                 + "FROM consumption_records ORDER BY recorded_at DESC";
 
-        try (Connection conn = DatabaseConnection.openNewConnection();
-             PreparedStatement pstmt = conn.prepareStatement(sql);
+        try (PreparedStatement pstmt = conn.prepareStatement(sql);
              ResultSet rs = pstmt.executeQuery()) {
 
             while (rs.next()) {
@@ -412,9 +453,6 @@ class EnergyRepository {
                         toLocalDate(rs.getTimestamp("recorded_at"))
                 ));
             }
-
-        } catch (SQLException e) {
-            System.err.println("Error fetching consumption: " + e.getMessage());
         }
 
         return records;
@@ -486,12 +524,48 @@ class EnergyRepository {
         );
     }
 
+    /** Fetches all GUI data over a single JDBC connection to minimize TLS handshakes. */
+    public DashboardSnapshot loadDashboardSnapshot() throws SQLException {
+        try (Connection conn = DatabaseConnection.openNewConnection()) {
+            List<EnergySource> sources = getAllSources(conn);
+            List<GenerationRecord> generations = getGenerationRecords(conn);
+            List<ConsumptionRecord> consumptions = getConsumptionRecords(conn);
+
+            double solarTotal = 0.0;
+            double windTotal = 0.0;
+            for (GenerationRecord g : generations) {
+                if (g.getSource() instanceof SolarEnergy) {
+                    solarTotal += g.getNetKwh();
+                } else {
+                    windTotal += g.getNetKwh();
+                }
+            }
+            double totalConsumed = 0.0;
+            for (ConsumptionRecord c : consumptions) {
+                totalConsumed += c.getKwh();
+            }
+
+            DashboardStats stats = new DashboardStats(
+                    solarTotal + windTotal,
+                    totalConsumed,
+                    solarTotal,
+                    windTotal,
+                    sources.size()
+            );
+            return new DashboardSnapshot(sources, generations, consumptions, stats);
+        }
+    }
+
     // 5. GROUPED GENERATION DATA
 
     public Map<String, Double> getGroupedGeneration(String period) {
-        Map<String, Double> map = new TreeMap<>();
+        return groupGeneration(getGenerationRecords(), period);
+    }
 
-        List<GenerationRecord> records = getGenerationRecords();
+    public static Map<String, Double> groupGeneration(
+            List<GenerationRecord> records, String period) {
+        Map<String, Double> map = new TreeMap<>();
+        if (records == null) return map;
 
         for (GenerationRecord record : records) {
             LocalDate date = record.getDate();

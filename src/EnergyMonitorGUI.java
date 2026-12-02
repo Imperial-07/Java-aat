@@ -12,9 +12,19 @@ import java.util.List;
 import java.util.stream.Collectors;
 
 public class EnergyMonitorGUI extends JFrame {
-    private final EnergyRepository repo = new EnergyRepository();
+    private final EnergyRepository repo = new EnergyRepository(false);
     private final CardLayout cardLayout = new CardLayout();
     private final JPanel contentPanel = new JPanel(cardLayout);
+
+    // Cached snapshot & async refresh state
+    private List<EnergySource> cachedSources = Collections.emptyList();
+    private List<GenerationRecord> cachedGenerations = Collections.emptyList();
+    private List<ConsumptionRecord> cachedConsumptions = Collections.emptyList();
+    private DashboardStats cachedStats = new DashboardStats(0, 0, 0, 0, 0);
+    private boolean hasLoadedData = false;
+    private boolean refreshInFlight = false;
+    private boolean refreshQueued = false;
+    private JLabel lblSyncStatus;
 
     // Theme state (defaults to sleek Dark Mode, toggleable to Light Mode)
     private boolean darkMode = true;
@@ -93,6 +103,12 @@ public class EnergyMonitorGUI extends JFrame {
         setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
         setLocationRelativeTo(null);
         setLayout(new BorderLayout());
+        addWindowListener(new WindowAdapter() {
+            @Override
+            public void windowClosing(WindowEvent e) {
+                repo.shutdown();
+            }
+        });
 
         rebuildShell();
         refreshAllViews();
@@ -233,7 +249,7 @@ public class EnergyMonitorGUI extends JFrame {
                 darkMode = !darkMode;
                 applyPaletteValues();
                 rebuildShell();
-                refreshAllViews();
+                applyCachedDataToViews();
             }
         });
 
@@ -286,7 +302,7 @@ public class EnergyMonitorGUI extends JFrame {
                 if (rate <= 0) throw new NumberFormatException();
                 EnergySource.TARIFF_RATE = rate;
                 lblSidebarTariff.setText("₹" + rate + " / kWh");
-                refreshAllViews();
+                applyCachedDataToViews();
             } catch (NumberFormatException ex) {
                 JOptionPane.showMessageDialog(this, "Enter a valid positive tariff rate.");
             }
@@ -320,7 +336,6 @@ public class EnergyMonitorGUI extends JFrame {
             activeView = key;
             cardLayout.show(contentPanel, key);
             updateNavSelection();
-            refreshAllViews();
         });
         navButtons.put(key, btn);
         sidebar.add(btn);
@@ -342,9 +357,16 @@ public class EnergyMonitorGUI extends JFrame {
                 new EmptyBorder(12, 24, 12, 24)
         ));
 
-        // Right: Date & Quick Log pill
+        // Right: Sync status, Refresh, Date & Quick Log pill
         JPanel rightWrap = new JPanel(new FlowLayout(FlowLayout.RIGHT, 10, 0));
         rightWrap.setOpaque(false);
+
+        lblSyncStatus = new JLabel(refreshInFlight ? "Syncing..." : (hasLoadedData ? "Synced" : "Connecting..."));
+        lblSyncStatus.setFont(new Font("SansSerif", Font.BOLD, 11));
+        lblSyncStatus.setForeground(refreshInFlight ? ACCENT_AMBER : ACCENT_EMERALD);
+
+        JButton btnRefresh = createPillButton("↻  Refresh", bgSubCard, textPrimary);
+        btnRefresh.addActionListener(e -> refreshAllViews());
 
         JLabel datePill = new JLabel("  " + LocalDate.now() + "  ");
         datePill.setFont(new Font("SansSerif", Font.BOLD, 11));
@@ -357,6 +379,8 @@ public class EnergyMonitorGUI extends JFrame {
             updateNavSelection();
         });
 
+        rightWrap.add(lblSyncStatus);
+        rightWrap.add(btnRefresh);
         rightWrap.add(datePill);
         rightWrap.add(quickLogPill);
 
@@ -423,7 +447,7 @@ public class EnergyMonitorGUI extends JFrame {
                     pb.setBackground(active ? ACCENT_EMERALD : bgSubCard);
                     pb.setForeground(active ? Color.WHITE : textMuted);
                 }
-                genTrendChart.setData(repo.getGroupedGeneration(selectedPeriod));
+                genTrendChart.setData(EnergyRepository.groupGeneration(cachedGenerations, selectedPeriod));
             });
             periodButtons.add(b);
             periodToolbar.add(b);
@@ -530,8 +554,7 @@ public class EnergyMonitorGUI extends JFrame {
             }
             int row = table.convertRowIndexToModel(viewRow);
             int id = (int) sourceTableModel.getValueAt(row, 0);
-            repo.deleteSource(id);
-            refreshAllViews();
+            runAsyncMutation(btnDelete, () -> repo.deleteSource(id), null);
         });
 
         actions.add(btnEdit);
@@ -546,22 +569,25 @@ public class EnergyMonitorGUI extends JFrame {
             String name = txtSrcName.getText();
             String loc = txtSrcLoc.getText();
             double cap = Double.parseDouble(txtSrcCap.getText().trim());
+            Integer targetEditId = editingSourceId;
 
-            if (editingSourceId == null) {
-                repo.addSource(type, name, loc, cap);
-            } else {
-                repo.updateSource(editingSourceId, type, name, loc, cap);
-                editingSourceId = null;
-                btnSaveSource.setText("+ Add Energy Source");
-            }
-            txtSrcName.setText("");
-            txtSrcLoc.setText("");
-            txtSrcCap.setText("");
-            refreshAllViews();
+            runAsyncMutation(btnSaveSource, () -> {
+                if (targetEditId == null) {
+                    repo.addSource(type, name, loc, cap);
+                } else {
+                    repo.updateSource(targetEditId, type, name, loc, cap);
+                }
+            }, () -> {
+                if (targetEditId != null) {
+                    editingSourceId = null;
+                    btnSaveSource.setText("+ Add Energy Source");
+                }
+                txtSrcName.setText("");
+                txtSrcLoc.setText("");
+                txtSrcCap.setText("");
+            });
         } catch (NumberFormatException ex) {
             JOptionPane.showMessageDialog(this, "Enter a valid numeric capacity.", "Input Error", JOptionPane.ERROR_MESSAGE);
-        } catch (InvalidMeterReadingException ex) {
-            JOptionPane.showMessageDialog(this, ex.getMessage(), "Validation Error", JOptionPane.ERROR_MESSAGE);
         }
     }
 
@@ -592,11 +618,8 @@ public class EnergyMonitorGUI extends JFrame {
                 EnergySource src = (EnergySource) cmbGenSource.getSelectedItem();
                 double kwh = Double.parseDouble(txtGenKwh.getText().trim());
                 LocalDate date = LocalDate.parse(txtGenDate.getText().trim());
-                repo.addGeneration(src, kwh, date);
-                txtGenKwh.setText("");
-                refreshAllViews();
-            } catch (InvalidMeterReadingException ex) {
-                JOptionPane.showMessageDialog(this, ex.getMessage(), "Invalid Meter Reading", JOptionPane.ERROR_MESSAGE);
+                runAsyncMutation(btnSubmit, () -> repo.addGeneration(src, kwh, date),
+                        () -> txtGenKwh.setText(""));
             } catch (Exception ex) {
                 JOptionPane.showMessageDialog(this, "Check kWh number and YYYY-MM-DD date format.", "Input Error", JOptionPane.ERROR_MESSAGE);
             }
@@ -623,8 +646,8 @@ public class EnergyMonitorGUI extends JFrame {
                 return;
             }
             int row = table.convertRowIndexToModel(viewRow);
-            repo.deleteGeneration((int) genTableModel.getValueAt(row, 0));
-            refreshAllViews();
+            int id = (int) genTableModel.getValueAt(row, 0);
+            runAsyncMutation(btnDeleteGen, () -> repo.deleteGeneration(id), null);
         });
 
         JPanel genHeaderRight = new JPanel(new FlowLayout(FlowLayout.RIGHT, 10, 0));
@@ -659,11 +682,8 @@ public class EnergyMonitorGUI extends JFrame {
             try {
                 LocalDate date = LocalDate.parse(txtConDate.getText().trim());
                 double kwh = Double.parseDouble(txtConKwh.getText().trim());
-                repo.addConsumption(kwh, date);
-                txtConKwh.setText("");
-                refreshAllViews();
-            } catch (InvalidMeterReadingException ex) {
-                JOptionPane.showMessageDialog(this, ex.getMessage(), "Invalid Reading", JOptionPane.ERROR_MESSAGE);
+                runAsyncMutation(btnSubmit, () -> repo.addConsumption(kwh, date),
+                        () -> txtConKwh.setText(""));
             } catch (Exception ex) {
                 JOptionPane.showMessageDialog(this, "Enter valid date (YYYY-MM-DD) and numeric kWh.", "Input Error", JOptionPane.ERROR_MESSAGE);
             }
@@ -690,8 +710,8 @@ public class EnergyMonitorGUI extends JFrame {
                 return;
             }
             int row = table.convertRowIndexToModel(viewRow);
-            repo.deleteConsumption((int) conTableModel.getValueAt(row, 0));
-            refreshAllViews();
+            int id = (int) conTableModel.getValueAt(row, 0);
+            runAsyncMutation(btnDeleteCon, () -> repo.deleteConsumption(id), null);
         });
 
         JPanel conHeaderRight = new JPanel(new FlowLayout(FlowLayout.RIGHT, 10, 0));
@@ -772,9 +792,9 @@ public class EnergyMonitorGUI extends JFrame {
         String ymStr = txtReportMonth.getText().trim();
         try {
             YearMonth ym = YearMonth.parse(ymStr);
-            List<GenerationRecord> gens = repo.getGenerationRecords().stream()
+            List<GenerationRecord> gens = cachedGenerations.stream()
                     .filter(r -> YearMonth.from(r.getDate()).equals(ym)).collect(Collectors.toList());
-            List<ConsumptionRecord> cons = repo.getConsumptionRecords().stream()
+            List<ConsumptionRecord> cons = cachedConsumptions.stream()
                     .filter(r -> YearMonth.from(r.getDate()).equals(ym)).collect(Collectors.toList());
 
             double totalGen = gens.stream().mapToDouble(GenerationRecord::getNetKwh).sum();
@@ -812,11 +832,11 @@ public class EnergyMonitorGUI extends JFrame {
         if (chooser.showSaveDialog(this) == JFileChooser.APPROVE_OPTION) {
             try (PrintWriter pw = new PrintWriter(chooser.getSelectedFile())) {
                 pw.println("Type,Date,Source,Category,Net_kWh");
-                for (GenerationRecord g : repo.getGenerationRecords()) {
+                for (GenerationRecord g : cachedGenerations) {
                     pw.printf("Generation,%s,%s,%s,%.2f%n",
                             g.getDate(), g.getSource().getName(), g.getSource().getSourceType(), g.getNetKwh());
                 }
-                for (ConsumptionRecord c : repo.getConsumptionRecords()) {
+                for (ConsumptionRecord c : cachedConsumptions) {
                     pw.printf("Consumption,%s,Facility Grid,Load,%.2f%n", c.getDate(), c.getKwh());
                 }
                 JOptionPane.showMessageDialog(this, "CSV exported successfully!");
@@ -826,37 +846,105 @@ public class EnergyMonitorGUI extends JFrame {
         }
     }
 
-    // ==================== REFRESH ALL DATA (WITH SWINGWORKER) ====================
-    private void refreshAllViews() {
-        new SwingWorker<DashboardStats, Void>() {
+    @FunctionalInterface
+    private interface DbTask {
+        void run() throws Exception;
+    }
+
+    private void setSyncStatus(String text, Color color) {
+        if (lblSyncStatus != null) {
+            lblSyncStatus.setText(text);
+            lblSyncStatus.setForeground(color);
+        }
+    }
+
+    private void runAsyncMutation(JButton triggerButton, DbTask task, Runnable onSuccessUi) {
+        if (triggerButton != null) triggerButton.setEnabled(false);
+        setSyncStatus("Saving...", ACCENT_AMBER);
+        new SwingWorker<Void, Void>() {
+            private Exception error;
+
             @Override
-            protected DashboardStats doInBackground() throws Exception {
-                return repo.computeStatsConcurrently();
+            protected Void doInBackground() {
+                try {
+                    task.run();
+                } catch (Exception ex) {
+                    error = ex;
+                }
+                return null;
             }
 
             @Override
             protected void done() {
-                try {
-                    DashboardStats st = get();
-                    lblTotalGen.setText(String.format("%.1f kWh", st.totalGenerated));
-                    lblTotalCon.setText(String.format("%.1f kWh", st.totalConsumed));
-                    double excess = st.totalGenerated - st.totalConsumed;
-                    lblExcess.setText(String.format("%+.1f kWh", excess));
-                    lblExcess.setForeground(excess >= 0 ? KPI_TEXT_DARK : new Color(185, 28, 28));
-                    lblSourceCount.setText(String.valueOf(st.sourceCount));
-
-                    solarWindPie.setValues(st.solarTotal, st.windTotal);
-                    genTrendChart.setData(repo.getGroupedGeneration(selectedPeriod));
-
-                    double savings = st.totalGenerated * EnergySource.TARIFF_RATE;
-                    lblAnalyticsSummary.setText(String.format(
-                            "Total Generated: %.1f kWh   •   Total Consumed: %.1f kWh   •   Estimated Tariff Savings: ₹%.2f",
-                            st.totalGenerated, st.totalConsumed, savings));
-                } catch (Exception ignored) {}
+                if (triggerButton != null) triggerButton.setEnabled(true);
+                if (error != null) {
+                    setSyncStatus("Error", ACCENT_DANGER);
+                    JOptionPane.showMessageDialog(EnergyMonitorGUI.this, error.getMessage(),
+                            "Operation Error", JOptionPane.ERROR_MESSAGE);
+                    return;
+                }
+                if (onSuccessUi != null) onSuccessUi.run();
+                refreshAllViews();
             }
         }.execute();
+    }
 
-        List<EnergySource> allSources = repo.getAllSources();
+    // ==================== REFRESH ALL DATA (SINGLE ASYNC SNAPSHOT + CACHE) ====================
+    private void refreshAllViews() {
+        if (refreshInFlight) {
+            refreshQueued = true;
+            return;
+        }
+        refreshInFlight = true;
+        setSyncStatus("Syncing...", ACCENT_AMBER);
+
+        new SwingWorker<DashboardSnapshot, Void>() {
+            @Override
+            protected DashboardSnapshot doInBackground() throws Exception {
+                return repo.loadDashboardSnapshot();
+            }
+
+            @Override
+            protected void done() {
+                refreshInFlight = false;
+                try {
+                    DashboardSnapshot snap = get();
+                    cachedSources = snap.sources;
+                    cachedGenerations = snap.generations;
+                    cachedConsumptions = snap.consumptions;
+                    cachedStats = snap.stats;
+                    hasLoadedData = true;
+                    setSyncStatus("Synced", ACCENT_EMERALD);
+                    applyCachedDataToViews();
+                } catch (Exception ex) {
+                    setSyncStatus("Sync failed", ACCENT_DANGER);
+                }
+                if (refreshQueued) {
+                    refreshQueued = false;
+                    refreshAllViews();
+                }
+            }
+        }.execute();
+    }
+
+    private void applyCachedDataToViews() {
+        DashboardStats st = cachedStats;
+        lblTotalGen.setText(String.format("%.1f kWh", st.totalGenerated));
+        lblTotalCon.setText(String.format("%.1f kWh", st.totalConsumed));
+        double excess = st.totalGenerated - st.totalConsumed;
+        lblExcess.setText(String.format("%+.1f kWh", excess));
+        lblExcess.setForeground(excess >= 0 ? KPI_TEXT_DARK : new Color(185, 28, 28));
+        lblSourceCount.setText(String.valueOf(st.sourceCount));
+
+        solarWindPie.setValues(st.solarTotal, st.windTotal);
+        genTrendChart.setData(EnergyRepository.groupGeneration(cachedGenerations, selectedPeriod));
+
+        double savings = st.totalGenerated * EnergySource.TARIFF_RATE;
+        lblAnalyticsSummary.setText(String.format(
+                "Total Generated: %.1f kWh   •   Total Consumed: %.1f kWh   •   Estimated Tariff Savings: ₹%.2f",
+                st.totalGenerated, st.totalConsumed, savings));
+
+        List<EnergySource> allSources = cachedSources;
         sourceTableModel.setRowCount(0);
         cmbGenSource.removeAllItems();
         activeSourcesListPanel.removeAll();
@@ -867,7 +955,7 @@ public class EnergyMonitorGUI extends JFrame {
         }
 
         if (allSources.isEmpty()) {
-            JLabel empty = new JLabel("No energy sources registered yet.");
+            JLabel empty = new JLabel(hasLoadedData ? "No energy sources registered yet." : "Loading energy sources...");
             empty.setForeground(textMuted);
             activeSourcesListPanel.add(empty);
         } else {
@@ -884,7 +972,7 @@ public class EnergyMonitorGUI extends JFrame {
         }
 
         genTableModel.setRowCount(0);
-        List<GenerationRecord> gens = repo.getGenerationRecords();
+        List<GenerationRecord> gens = cachedGenerations;
         double genSum = 0;
         for (GenerationRecord g : gens) {
             genSum += g.getNetKwh();
@@ -896,7 +984,7 @@ public class EnergyMonitorGUI extends JFrame {
                 gens.size(), genSum, gens.isEmpty() ? 0 : genSum / gens.size()));
 
         conTableModel.setRowCount(0);
-        List<ConsumptionRecord> cons = repo.getConsumptionRecords();
+        List<ConsumptionRecord> cons = cachedConsumptions;
         double conSum = 0;
         for (ConsumptionRecord c : cons) {
             conSum += c.getKwh();
